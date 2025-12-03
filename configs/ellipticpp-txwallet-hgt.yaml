@@ -25,7 +25,10 @@ share:
 
 model:
   type: hgt
-  loss_fun: cross_entropy
+  loss_fun: cross_entropy  # Options: 'cross_entropy', 'focal_loss', 'mse'
+  # Focal Loss hyperparameters (only used when loss_fun: focal_loss)
+  # focal_alpha: 0.25  # Weighting factor for rare class (default: 0.25)
+  # focal_gamma: 2.0   # Focusing parameter - higher = more focus on hard examples (default: 2.0)
 
 gnn:
   layer_type: hgtconv
@@ -40,6 +43,7 @@ gnn:
   clear_feature: True
   attn_heads: 1
   target_ntype: tx  # HGT 모델에서 사용할 타겟 노드 타입
+  use_hetero_fraudgt: True  # Edge gating과 attention bias를 사용하는 HeteroFraudGTConv 사용
 
 train:
   mode: custom

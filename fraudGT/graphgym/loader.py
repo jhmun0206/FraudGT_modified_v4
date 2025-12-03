@@ -19,11 +19,13 @@ from torch_geometric.loader import (ClusterLoader, DataLoader,
                                     NeighborLoader,
                                     NeighborSampler, RandomNodeSampler)
 from torch_geometric.utils import (index_to_mask, negative_sampling,
-                                   to_undirected)
+                                   to_undirected, sort_edge_index)
+from torch_geometric.transforms import BaseTransform
 
 import fraudGT.graphgym.register as register
 from fraudGT.graphgym.config import cfg
 from fraudGT.graphgym.models.transform import create_link_label, neg_sampling_transform
+from fraudGT.graphgym.models.port_numbering import add_port_numbering_to_data
 from fraudGT.datasets.temporal_dataset import TemporalDataset
 from yacs.config import CfgNode as CN
 
@@ -340,6 +342,72 @@ def create_dataset():
     return dataset
 
 
+class AddEgoIdHetero(BaseTransform):
+    """Add Ego-ID feature for heterogeneous graphs."""
+    def __init__(self, target_ntype: str):
+        super().__init__()
+        self.target_ntype = target_ntype
+    
+    def forward(self, data: HeteroData):
+        """Forward method required by BaseTransform."""
+        if self.target_ntype not in data.node_types:
+            return data
+        
+        x = data[self.target_ntype].x
+        device = x.device
+        batch_size = getattr(data[self.target_ntype], 'batch_size', None)
+        
+        if batch_size is None:
+            return data
+        
+        # Create ego-id feature: 1 for center nodes, 0 for others
+        ego_id = torch.zeros(x.shape[0], 1, device=device)
+        center_nodes = torch.arange(batch_size, device=device)
+        ego_id[center_nodes] = 1.0
+        
+        # Concatenate to node features
+        data[self.target_ntype].x = torch.cat([x, ego_id], dim=1)
+        
+        return data
+
+
+def sort_edges_by_importance(data: HeteroData, edge_attr_key: str = 'edge_attr'):
+    """
+    Sort edges by importance (e.g., amount) for efficient sampling.
+    This ensures NeighborLoader prioritizes important edges.
+    
+    Args:
+        data: HeteroData object
+        edge_attr_key: Key to access edge attributes (default: 'edge_attr')
+    """
+    for edge_type in data.edge_types:
+        edge_index = data[edge_type].edge_index
+        edge_attr = getattr(data[edge_type], edge_attr_key, None)
+        
+        if edge_attr is not None and edge_attr.numel() > 0:
+            # Use first edge attribute dimension as importance (e.g., amount)
+            if edge_attr.dim() == 1:
+                importance = edge_attr
+            else:
+                # Use sum or first dimension as importance
+                importance = edge_attr[:, 0] if edge_attr.size(1) > 0 else edge_attr.sum(dim=1)
+            
+            # Sort by importance (descending: most important first)
+            sorted_indices = torch.argsort(importance, descending=True)
+            
+            # Reorder edges
+            data[edge_type].edge_index = edge_index[:, sorted_indices]
+            if edge_attr.dim() == 1:
+                data[edge_type][edge_attr_key] = edge_attr[sorted_indices]
+            else:
+                data[edge_type][edge_attr_key] = edge_attr[sorted_indices, :]
+        else:
+            # No edge attributes, just sort by destination node for consistency
+            data[edge_type].edge_index = sort_edge_index(edge_index)
+    
+    return data
+
+
 def get_loader(dataset, sampler, batch_size, shuffle=True, split='train'):
     # Try to use customized graph sampler
     func = register.sampler_dict.get(sampler, None)
@@ -354,6 +422,22 @@ def get_loader(dataset, sampler, batch_size, shuffle=True, split='train'):
                                   pin_memory=True)
     elif sampler == "neighbor":
         data0 = dataset[0]
+        
+        # Add Port Numbering if enabled
+        if isinstance(data0, HeteroData) and getattr(cfg.dataset, 'add_ports', False):
+            data0 = add_port_numbering_to_data(data0)
+        
+        # Sort edges by importance for efficient sampling
+        if isinstance(data0, HeteroData):
+            # Check if edge attributes exist
+            has_edge_attr = any(
+                hasattr(data0[edge_type], 'edge_attr') and 
+                data0[edge_type].edge_attr is not None 
+                for edge_type in data0.edge_types
+            )
+            if has_edge_attr:
+                data0 = sort_edges_by_importance(data0)
+        
         sizes = cfg.train.neighbor_sizes[:cfg.gnn.layers_mp]
 
         # Choose input_nodes per split (prefer split mask if present)
@@ -372,6 +456,12 @@ def get_loader(dataset, sampler, batch_size, shuffle=True, split='train'):
         # NeighborLoader accepts bool mask, LongTensor of indices, or a NodeType string for hetero.
         # For hetero graphs, input_nodes must be (node_type, mask) tuple.
 
+        # Create transform for Ego-ID if enabled
+        transform = None
+        if getattr(cfg.train, 'add_ego_id', False) and isinstance(data0, HeteroData):
+            task = getattr(cfg.dataset, 'target_ntype', None) or getattr(cfg.dataset, 'task_entity', 'node')
+            transform = AddEgoIdHetero(target_ntype=task)
+
         loader_train = NeighborLoader(
             data0,
             num_neighbors=sizes,          # 예: [20, 15, 10] 등
@@ -379,7 +469,8 @@ def get_loader(dataset, sampler, batch_size, shuffle=True, split='train'):
             shuffle=shuffle,
             input_nodes=input_nodes,      # 마스크 없으면 전체에서 샘플링
             num_workers=cfg.num_workers,
-            pin_memory=True
+            pin_memory=True,
+            transform=transform
         )
     elif sampler == "random_node":
         loader_train = RandomNodeSampler(dataset[0],

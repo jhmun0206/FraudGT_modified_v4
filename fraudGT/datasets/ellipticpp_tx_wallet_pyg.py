@@ -321,8 +321,8 @@ class EllipticPPPyG_TxWallet(InMemoryDataset):
         # 인덱스 일관성 확인
         assert wallet_x.shape[0] == num_wallets, f"Wallet feature tensor size mismatch: {wallet_x.shape[0]} != {num_wallets}"
         
-        # ========== 8. Edge Index 생성 ==========
-        print("[INFO] Edge Index 생성 중...")
+        # ========== 8. Edge Index 및 Edge Attributes 생성 ==========
+        print("[INFO] Edge Index 및 Edge Attributes 생성 중...")
         hetero = HeteroData()
         
         # Transaction 노드
@@ -334,6 +334,25 @@ class EllipticPPPyG_TxWallet(InMemoryDataset):
         
         # Wallet 노드
         hetero['wallet'].x = wallet_x
+        
+        # Helper: 엣지 속성 컬럼 선택 및 정규화
+        def build_edge_attr(df, drop_cols, edge_type_name):
+            """ID 컬럼을 제외한 숫자형 컬럼을 edge_attr로 사용하고 정규화."""
+            if df is None or len(df) == 0:
+                return None, None
+            num_df = df.drop(columns=[c for c in drop_cols if c in df.columns], errors='ignore')
+            numeric_cols = num_df.select_dtypes(include=[np.number]).columns.tolist()
+            if len(numeric_cols) == 0:
+                print(f"    [INFO] {edge_type_name}: 사용할 numeric edge feature가 없어 edge_attr 생략")
+                return None, None
+            feats = num_df[numeric_cols].fillna(0).to_numpy(dtype=np.float32)
+            mean = feats.mean(axis=0, keepdims=True)
+            std = feats.std(axis=0, keepdims=True)
+            std = np.clip(std, 1e-6, None)
+            feats = (feats - mean) / std
+            edge_attr = torch.from_numpy(feats).float()
+            print(f"    [INFO] {edge_type_name}: edge_attr 생성 완료 - shape={edge_attr.shape}, cols={numeric_cols}")
+            return edge_attr, numeric_cols
         
         # ('tx', 'fwd', 'tx') 엣지
         print("    ('tx', 'fwd', 'tx') 엣지 처리 중...")
@@ -351,10 +370,20 @@ class EllipticPPPyG_TxWallet(InMemoryDataset):
                 tx_dst_list.append(tx_id2idx[d])
         
         if len(tx_src_list) > 0:
-            hetero[('tx', 'fwd', 'tx')].edge_index = torch.tensor(
+            edge_index_fwd = torch.tensor(
                 [tx_src_list, tx_dst_list], dtype=torch.long
             ).contiguous()
-            print(f"  - ('tx', 'fwd', 'tx'): {len(tx_src_list):,}개")
+            hetero[('tx', 'fwd', 'tx')].edge_index = edge_index_fwd
+            print(f"  - ('tx', 'fwd', 'tx'): {edge_index_fwd.size(1):,}개")
+            # txs_edgelist 기반 edge_attr (ID 컬럼 제외한 numeric 컬럼)
+            edge_attr_fwd, cols_fwd = build_edge_attr(
+                txs_edges, drop_cols=[tx_src_col, tx_dst_col], edge_type_name="('tx','fwd','tx')"
+            )
+            if edge_attr_fwd is not None:
+                # edge_index_fwd와 동일한 순서이므로 바로 할당
+                assert edge_attr_fwd.size(0) == edge_index_fwd.size(1), \
+                    f"('tx','fwd','tx') edge_attr 수 mismatch: {edge_attr_fwd.size(0)} vs {edge_index_fwd.size(1)}"
+                hetero[('tx', 'fwd', 'tx')].edge_attr = edge_attr_fwd
         
         # ('tx', 'rev', 'tx') 엣지 (reverse)
         if ('tx', 'fwd', 'tx') in hetero.edge_types:
@@ -383,7 +412,7 @@ class EllipticPPPyG_TxWallet(InMemoryDataset):
                 
                 # 유효한 매핑만 필터링
                 valid_mask = txaddr_edges['tx_idx'].notna() & txaddr_edges['wallet_idx'].notna()
-                txaddr_valid = txaddr_edges[valid_mask]
+                txaddr_valid = txaddr_edges[valid_mask].copy()
                 print(f"      [DEBUG] Tx→Wallet valid edges: {valid_mask.sum():,}개")
                 print(f"      [DEBUG] tx_idx notna: {txaddr_edges['tx_idx'].notna().sum():,}개")
                 print(f"      [DEBUG] wallet_idx notna: {txaddr_edges['wallet_idx'].notna().sum():,}개")
@@ -402,9 +431,18 @@ class EllipticPPPyG_TxWallet(InMemoryDataset):
                     edge_index_tx_to_wallet = torch.tensor(
                         [src_tx, dst_wallet], dtype=torch.long
                     ).contiguous()
-                    
                     hetero[('tx', 'to', 'wallet')].edge_index = edge_index_tx_to_wallet
-                    print(f"  - ('tx', 'to', 'wallet'): {len(src_tx):,}개")
+                    print(f"  - ('tx', 'to', 'wallet'): {edge_index_tx_to_wallet.size(1):,}개")
+                    
+                    # edge_attr: txaddr_valid에서 ID/인덱스 컬럼 제외한 numeric 컬럼
+                    drop_cols = [wallet_col, tx_col, 'tx_idx', 'wallet_idx']
+                    edge_attr_tx_to_wallet, cols_tx_to_wallet = build_edge_attr(
+                        txaddr_valid, drop_cols=drop_cols, edge_type_name="('tx','to','wallet')"
+                    )
+                    if edge_attr_tx_to_wallet is not None:
+                        assert edge_attr_tx_to_wallet.size(0) == edge_index_tx_to_wallet.size(1), \
+                            f"('tx','to','wallet') edge_attr 수 mismatch: {edge_attr_tx_to_wallet.size(0)} vs {edge_index_tx_to_wallet.size(1)}"
+                        hetero[('tx', 'to', 'wallet')].edge_attr = edge_attr_tx_to_wallet
         
         # ('wallet', 'from', 'tx') 엣지
         if addrtx_edges is not None:
@@ -427,7 +465,7 @@ class EllipticPPPyG_TxWallet(InMemoryDataset):
                 
                 # 유효한 매핑만 필터링
                 valid_mask = addrtx_edges['wallet_idx'].notna() & addrtx_edges['tx_idx'].notna()
-                addrtx_valid = addrtx_edges[valid_mask]
+                addrtx_valid = addrtx_edges[valid_mask].copy()
                 print(f"      [DEBUG] Wallet→Tx valid edges: {valid_mask.sum():,}개")
                 print(f"      [DEBUG] wallet_idx notna: {addrtx_edges['wallet_idx'].notna().sum():,}개")
                 print(f"      [DEBUG] tx_idx notna: {addrtx_edges['tx_idx'].notna().sum():,}개")
@@ -444,9 +482,17 @@ class EllipticPPPyG_TxWallet(InMemoryDataset):
                     edge_index_wallet_to_tx = torch.tensor(
                         [src_wallet, dst_tx], dtype=torch.long
                     ).contiguous()
-                    
                     hetero[('wallet', 'from', 'tx')].edge_index = edge_index_wallet_to_tx
-                    print(f"  - ('wallet', 'from', 'tx'): {len(src_wallet):,}개")
+                    print(f"  - ('wallet', 'from', 'tx'): {edge_index_wallet_to_tx.size(1):,}개")
+                    
+                    drop_cols = [wallet_col, tx_col, 'wallet_idx', 'tx_idx']
+                    edge_attr_wallet_from_tx, cols_wallet_from_tx = build_edge_attr(
+                        addrtx_valid, drop_cols=drop_cols, edge_type_name="('wallet','from','tx')"
+                    )
+                    if edge_attr_wallet_from_tx is not None:
+                        assert edge_attr_wallet_from_tx.size(0) == edge_index_wallet_to_tx.size(1), \
+                            f"('wallet','from','tx') edge_attr 수 mismatch: {edge_attr_wallet_from_tx.size(0)} vs {edge_index_wallet_to_tx.size(1)}"
+                        hetero[('wallet', 'from', 'tx')].edge_attr = edge_attr_wallet_from_tx
         
         # ('wallet', 'link', 'wallet') 엣지 (옵션)
         if addraddr_edges is not None:
@@ -499,9 +545,17 @@ class EllipticPPPyG_TxWallet(InMemoryDataset):
                     edge_index_wallet_wallet = torch.tensor(
                         [src_wallet, dst_wallet], dtype=torch.long
                     ).contiguous()
-                    
                     hetero[('wallet', 'link', 'wallet')].edge_index = edge_index_wallet_wallet
-                    print(f"  - ('wallet', 'link', 'wallet'): {len(src_wallet):,}개")
+                    print(f"  - ('wallet', 'link', 'wallet'): {edge_index_wallet_wallet.size(1):,}개")
+                    
+                    drop_cols = [wallet_src_col, wallet_dst_col, 'src_idx', 'dst_idx']
+                    edge_attr_wallet_link, cols_wallet_link = build_edge_attr(
+                        addraddr_valid, drop_cols=drop_cols, edge_type_name="('wallet','link','wallet')"
+                    )
+                    if edge_attr_wallet_link is not None:
+                        assert edge_attr_wallet_link.size(0) == edge_index_wallet_wallet.size(1), \
+                            f"('wallet','link','wallet') edge_attr 수 mismatch: {edge_attr_wallet_link.size(0)} vs {edge_index_wallet_wallet.size(1)}"
+                        hetero[('wallet', 'link', 'wallet')].edge_attr = edge_attr_wallet_link
         
         # ========== 9. 통계 출력 ==========
         print("\n" + "=" * 80)

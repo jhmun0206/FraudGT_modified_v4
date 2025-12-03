@@ -319,7 +319,7 @@ def set_cfg(cfg):
     # Auto match computational budget, match upper bound / lower bound
     cfg.model.match_upper = True
 
-    # Loss function: cross_entropy, mse
+    # Loss function: cross_entropy, mse, focal_loss
     cfg.model.loss_fun = 'cross_entropy'
 
     # size average for loss function. 'mean' or 'sum'
@@ -327,6 +327,10 @@ def set_cfg(cfg):
 
     # Threshold for binary classification
     cfg.model.thresh = 0.5
+
+    # Focal Loss hyperparameters
+    cfg.model.focal_alpha = 0.25  # Weighting factor for rare class
+    cfg.model.focal_gamma = 2.0   # Focusing parameter (higher = more focus on hard examples)
 
     # ============== Link/edge tasks only
     # Edge decoding methods.
@@ -406,6 +410,9 @@ def set_cfg(cfg):
 
     # After concat attention heads, add a linear layer
     cfg.gnn.attn_final_linear = False
+
+    # Use HeteroFraudGTConv (with edge gating and attention bias) instead of standard HGTConv
+    cfg.gnn.use_hetero_fraudgt = False
 
     # After concat attention heads, add a linear layer
     cfg.gnn.attn_final_linear_bn = False
